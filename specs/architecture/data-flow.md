@@ -47,11 +47,11 @@ Actors: `openvpn-keygen.js` → libexec `keygen_async`/`keygen` → openssl/open
 1. On view load `initkeys` is fired async (`openvpn.js:5951` → `root/usr/libexec/luci-app-openvpn-plus:2681`): it regenerates the `*_default.*` set only when files are missing (`:2118-2131`, waterfall `:2177-2222`, lock `:2113`); the UI gates on `keysReady` with a 2 s poll (`openvpn.js:1100-1130`, `:5868`).
 2. Server instance creation opens the automated keygen modal with file/UCI callbacks (`openvpn.js:4610-4621`).
 3. Step 1 (CA): `keygen.js` calls `[keygen, backendType, instance, bits, days, cn, custom]` (`openvpn-keygen.js:573`) → dispatch `keygen_async` (`root/usr/libexec/luci-app-openvpn-plus:2818`) → worker spawn `:2723` → `keygen()` case on type `:2302`; each type runs a backgrounded subshell appending progress/errors to `/tmp/openvpn.keygen.log` (`:2280`, CA success marker `:2326`).
-4. `keygen.js` polls the log via `readfile` (`openvpn-keygen.js:592-600`) and chains step 2 (`:624`) and step 3 (`:634`) against staged RAM files `/tmp/openvpn.keygen.*.tmp` (`root/usr/libexec/luci-app-openvpn-plus:2281-2289`).
+4. `keygen.js` polls the log via `readfile` with a single-flight, snapshot-consuming poller (`openvpn-keygen.js:626-663`) and chains step 2 (`:676`) and step 3 (`:686`) against staged RAM files `/tmp/openvpn.keygen.*.tmp` (`root/usr/libexec/luci-app-openvpn-plus:2281-2289`); every staged asset is PEM-validated before the chain advances (`:648-657`).
 5. `keymeta` classifies any key file before use — CA/cert/private/DH/static-V1(unsupported)/tls-crypt-v2 (`root/usr/libexec/luci-app-openvpn-plus:2005-2101`).
-6. `keygenclean` removes the staging area (`root/usr/libexec/luci-app-openvpn-plus:2102-2108`; called from `openvpn-keygen.js:512` on every terminal branch `:672-707`).
+6. `keygenclean` removes the staging area (`root/usr/libexec/luci-app-openvpn-plus:2102-2108`; awaited from `openvpn-keygen.js:512` on every terminal branch BEFORE the chained/terminal callback `:725-742`).
 
-Failure paths: staging nodes missing for signing ⇒ `ERROR: Required multi-stage RAM staging nodes are missing or empty!` in the log (`root/usr/libexec/luci-app-openvpn-plus:2364`), UI aborts and cleans; any error tail is displayed from the log read (`openvpn-keygen.js:595-600`); `initkeys` openssl failure ⇒ dummy keys (`root/usr/libexec/luci-app-openvpn-plus:2240-2249`).
+Failure paths: staging nodes missing for signing ⇒ `ERROR: Required multi-stage RAM staging nodes are missing or empty!` in the log (`root/usr/libexec/luci-app-openvpn-plus:2364`), UI aborts and cleans; any error tail is displayed from the log read (`openvpn-keygen.js:638-640`, abort at `:747-754`); `initkeys` openssl failure ⇒ dummy keys (`root/usr/libexec/luci-app-openvpn-plus:2240-2249`).
 
 ## F4 — Profile export / QR
 
@@ -61,7 +61,7 @@ Actors: `openvpn.js` export modal → libexec `symlink` → uhttpd; `luci-lib-uq
 2. Export: `[symlink, id, 'create', link_id]` (`openvpn.js:2398`) → backend requires the profile file (`root/usr/libexec/luci-app-openvpn-plus:797-798`), mints a 9-byte urandom token (`:802-808`), copies it chmod 644 into a RAM session dir `/tmp/luci-ovpn-plus/` (`:810-816`), guards `/www/ovpn-downloads` (chmod 700 + `index.html` redirect against listing, `:818-825`), symlinks the session (`:827-831`) and prints `http://<lanip>/ovpn-downloads/ovpn-tmp-<token>-<inst>/<name>.ovpn` (`:834-845`).
 3. The view strips `SUCCESS: ` into `downloadUrl` (`openvpn.js:2402-2406`) and renders it as SVG QR via `uqr.renderSVG` (`openvpn.js:2263-2271`); modal shows URL + QR + download button (`openvpn.js:2300-2340`, invoked `:3314`).
 4. On modal close the link is revoked: `[symlink, id, 'delete', link_id]` (`openvpn.js:2477`) → symlinks and RAM dirs removed (`root/usr/libexec/luci-app-openvpn-plus:852-867`).
-5. Alternates: direct Blob download of the conf text (`openvpn-keygen.js:458-465`) and CA bundle `keys_<name>.crt` (`openvpn-keygen.js:1282-1285`).
+5. Alternates: direct Blob download of the conf text (`openvpn-keygen.js:458-465`) and CA bundle `keys_<name>.crt` (`openvpn-keygen.js:1348-1351`).
 
 Failure paths: profile missing ⇒ `ERROR: Profile file missing.` (`root/usr/libexec/luci-app-openvpn-plus:798`); token generation failure ⇒ error return (`:805-808`); uqr not loaded ⇒ textual fallback notice (`openvpn.js:2287-2291`); URL dies with the modal window (`openvpn.js:2330-2339`).
 

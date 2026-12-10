@@ -509,7 +509,7 @@ const executeAsynchronousKeyGen = function (instance_id, active_mode, rawBitsSel
 		return;
 	}
 
-	const keygenCleanUp = function () { secureFileCallbacks.luci_app_openvpn_plus([CFG.LIBEXEC.keygenclean]); };
+	const keygenCleanUp = function () { return secureFileCallbacks.luci_app_openvpn_plus([CFG.LIBEXEC.keygenclean]); };
 
 	const days = (parseInt(selectedYears, 10) * 365).toString();
 
@@ -588,28 +588,80 @@ const executeAsynchronousKeyGen = function (instance_id, active_mode, rawBitsSel
 		statusOutputNode.value = accumulatedPkiLog;
 	}
 
+	// Expected PEM shape per backend stage. A payload that does not match its
+	// stage is treated as "not ready yet" (torn write or a stale tmp file left
+	// by an overlapping generator session) so wrong crypto material can never
+	// reach a compiled profile.
+	const assetLooksValid = function (stageType, asset) {
+		if (stageType === KEYTYPE.ca || stageType === KEYTYPE.server_cert || stageType === KEYTYPE.client_cert) {
+			return /-----BEGIN CERTIFICATE-----[\s\S]+-----END CERTIFICATE-----/.test(asset);
+		}
+		if (stageType === KEYTYPE.server_key || stageType === KEYTYPE.client_key) {
+			return /-----BEGIN [^\n]*PRIVATE KEY-----[\s\S]+-----END [^\n]*PRIVATE KEY-----/.test(asset);
+		}
+		if (stageType === KEYTYPE.dh) {
+			return asset.indexOf('-----BEGIN') !== -1 && asset.indexOf('DH PARAMETERS') !== -1;
+		}
+		if (stageType === KEYTYPE.server_tls2 || stageType === KEYTYPE.client_tls2) {
+			return /-----BEGIN OpenVPN tls-crypt-v2 [\s\S]+-----END OpenVPN tls-crypt-v2/.test(asset);
+		}
+		return false;
+	};
+
+	// Terminal branches run exactly once per generator session
+	let terminalFired = false;
+
+	// RACE GUARD: a single rpcd round trip can take longer than the 200 ms
+	// tick, so multiple read chains used to overlap and act on stale log
+	// snapshots and stale tmp files - a delayed tick could see the previous
+	// stage's WORKFLOW_SUCCESSFUL marker and feed that stage's tmp content
+	// into the next step (corrupting pki_payload.cert). pollInFlight
+	// serializes the chains; lastSeenLog drops log snapshots that were
+	// already handled (covers the window between stage dispatch and the
+	// backend truncating the shared log file).
+	let pollInFlight = false;
+	let lastSeenLog = null;
+
 	// Start a timer loop to read the progress log file every 200 milliseconds
 	const logPollerInterval = setInterval(function () {
 		pollCount++;
 
-		secureFileCallbacks.secureReadFile(CFG.FILE.openvpn_keygen_log).then(function (logContent) {
-			if (logContent && logContent.trim() !== '') {
-				const beautifiedLog = logContent.replace(/\[CMD\]/g, ICON.LAPTOP);
-				statusOutputNode.value = accumulatedPkiLog + beautifiedLog;
-				statusOutputNode.scrollTop = statusOutputNode.scrollHeight;
+		if (pollInFlight) {
+			// Previous read chain is still in flight; skip this tick instead of
+			// overlapping another chain on the shared log/tmp pool.
+			return;
+		}
+		pollInFlight = true;
 
-				// Check if the log file says that the current step was successful
-				if (logContent.lastIndexOf('LOG: WORKFLOW_SUCCESSFUL') !== -1) {
+		secureFileCallbacks.secureReadFile(CFG.FILE.openvpn_keygen_log).then(async function (logContent) {
+			try {
+				if (logContent && logContent.trim() !== '' && logContent !== lastSeenLog) {
+					const beautifiedLog = logContent.replace(/\[CMD\]/g, ICON.LAPTOP);
+					statusOutputNode.value = accumulatedPkiLog + beautifiedLog;
+					statusOutputNode.scrollTop = statusOutputNode.scrollHeight;
 
-					// Map target key file name dynamically
-					let targetTmpFile = CFG.FILE.temp_openvpn_keygen + backendType + '.tmp';
+					// Check if the log file says that the current step was successful
+					if (logContent.lastIndexOf('LOG: WORKFLOW_SUCCESSFUL') !== -1) {
 
-					// Read the temporary file containing the generated text data
-					secureFileCallbacks.secureReadFile(targetTmpFile).then(function (finalAsset) {
+						// Snapshot the stage this observation belongs to; if the
+						// shared state moved on meanwhile, this read is stale.
+						const stageAtRead = backendType;
 
-						if (!finalAsset || finalAsset.trim() === '') {
+						// Map target key file name dynamically
+						const targetTmpFile = CFG.FILE.temp_openvpn_keygen + stageAtRead + '.tmp';
+
+						// Read the temporary file containing the generated text data
+						const finalAsset = await secureFileCallbacks.secureReadFile(targetTmpFile);
+
+						if (backendType !== stageAtRead || !finalAsset || finalAsset.trim() === '' || !assetLooksValid(stageAtRead, finalAsset)) {
+							// Tmp asset is not ready (or not ours) - keep polling
+							// and leave the success marker unconsumed for a later tick
 							return;
 						}
+
+						// Consume this log snapshot: identical later reads are stale
+						lastSeenLog = logContent;
+
 						const finalBeautifiedLog = beautifiedLog.replace('LOG: WORKFLOW_SUCCESSFUL', '').trim();
 						const log_separator_line = '\n\n--------------------------------------------------\n\n';
 
@@ -649,7 +701,7 @@ const executeAsynchronousKeyGen = function (instance_id, active_mode, rawBitsSel
 								}
 
 								// This part always runs, no matter what mode we are in
-								caPromise.then(function (liveCaContent) {
+								await caPromise.then(async function (liveCaContent) {
 
 									// Only save the CA content if we are in client_pki mode
 									if (active_mode === KEYTYPE.client_pki) {
@@ -666,10 +718,13 @@ const executeAsynchronousKeyGen = function (instance_id, active_mode, rawBitsSel
 									// Scroll to the bottom of the text area automatically
 									statusOutputNode.scrollTop = statusOutputNode.scrollHeight;
 
-									// Call the final callback function if it exists
-									if (typeof finalCallback === 'function') {
+									// Final callback fires exactly once, AFTER keygenclean:
+									// a chained generator (client tls-crypt-v2) must only
+									// start once the shared tmp/log pool has been wiped.
+									if (typeof finalCallback === 'function' && !terminalFired) {
+										terminalFired = true;
+										await keygenCleanUp();
 										finalCallback(true, pki_payload, null);
-										keygenCleanUp();
 									}
 								});
 							}
@@ -680,35 +735,46 @@ const executeAsynchronousKeyGen = function (instance_id, active_mode, rawBitsSel
 							statusOutputNode.value = accumulatedPkiLog + finalBeautifiedLog + log_separator_line + finalAsset;
 							statusOutputNode.scrollTop = statusOutputNode.scrollHeight;
 
-							if (typeof finalCallback === 'function') {
+							if (typeof finalCallback === 'function' && !terminalFired) {
+								terminalFired = true;
+								await keygenCleanUp();
 								finalCallback(true, null, finalAsset);
-								keygenCleanUp();
 							}
 						}
-					});
-				}
+					}
 
-				// Stop the timer loop if the background script logs an error
-				if (logContent.indexOf('ERROR:') !== -1) {
-					clearInterval(logPollerInterval);
-					if (typeof finalCallback === 'function') {
-						finalCallback(false, null, null);
-						keygenCleanUp();
+					// Stop the timer loop if the background script logs an error
+					if (logContent.indexOf('ERROR:') !== -1) {
+						lastSeenLog = logContent;
+						clearInterval(logPollerInterval);
+						if (!terminalFired) {
+							terminalFired = true;
+							await keygenCleanUp();
+							if (typeof finalCallback === 'function') {
+								finalCallback(false, null, null);
+							}
+						}
 					}
 				}
-			}
 
-			// Force stop the timer if the process takes too long
-			if (pollCount > 3000) {
-				clearInterval(logPollerInterval);
-				statusOutputNode.value += '\n' + TXT.ERROR.polling_threshold;
-				if (typeof finalCallback === 'function') {
-					finalCallback(false, null, null);
-					keygenCleanUp();
+				// Force stop the timer if the process takes too long
+				if (pollCount > 3000) {
+					clearInterval(logPollerInterval);
+					statusOutputNode.value += '\n' + TXT.ERROR.polling_threshold;
+					if (!terminalFired) {
+						terminalFired = true;
+						await keygenCleanUp();
+						if (typeof finalCallback === 'function') {
+							finalCallback(false, null, null);
+						}
+					}
 				}
+			} finally {
+				pollInFlight = false;
 			}
 		}).catch(function () {
 			// Ignore folder lag and keep running the loop
+			pollInFlight = false;
 		});
 	}, 200);
 };

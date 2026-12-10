@@ -11,13 +11,16 @@ _Citation shorthand: **keygen** = `root/www/luci-static/resources/view/vpn/openv
 ## Invariants
 
 - `initkeys` MUST be a singleton (lock `/var/run/openvpn.keygen.lock` + pidfile test-kill) and MUST leave a complete default key set even when openssl/openvpn fail — dummy files stand in so OpenVPN still parses — libexec:2113, libexec:2140-2141, libexec:2673-2681, dummies libexec:2240-2249
-- keygen step N+1 MUST wait for `LOG: WORKFLOW_SUCCESSFUL` of step N in `/tmp/openvpn.keygen.log`; polling aborts on `ERROR:` and hard-stops after 3000 polls — keygen:592-634, keygen:699-708, markers libexec:2326-2512
+- keygen step N+1 MUST wait for `LOG: WORKFLOW_SUCCESSFUL` of step N in `/tmp/openvpn.keygen.log`; polling aborts on `ERROR:` and hard-stops after 3000 polls — keygen:626-768, markers libexec:2326-2512
+- keygen polling MUST be single-flight: a tick is skipped while the previous log→tmp read chain is still in flight (rpcd latency exceeds the 200 ms tick) — keygen:622-623, keygen:629-635
+- Each log snapshot MUST be consumed exactly once (`lastSeenLog` freshness filter), so the stale `WORKFLOW_SUCCESSFUL` marker between stage dispatch and backend log truncation is never re-processed — keygen:638, keygen:663
+- A staged asset MUST match its stage's PEM shape (`assetLooksValid`) before the chain may advance; an empty, torn or wrong-type tmp file keeps the poller waiting instead — keygen:595-606, keygen:648-657
+- `keygenclean` MUST be awaited BEFORE the terminal `finalCallback` fires, so a chained generator (client tls-crypt-v2) starts only after the shared tmp/log pool is wiped; each terminal branch fires at most once (`terminalFired`) — keygen:725-728, keygen:739-742, keygen:751-752, keygen:512
 - Generated key material MUST be 0600 and `/etc/openvpn/keys` 0700 — libexec:2249-2251, libexec:2144-2147
 - Uploaded keys MUST be validated in a tmp path via `keymeta` first; a type mismatch requires an explicit confirm modal before the real path is written — js:3776-3829
 - Client imports lacking CA+cert+key MUST abort; missing tls-crypt-v2 requires `window.confirm`, decline cancels the import — js:2090-2093, js:2094-2100, backup path js:2175-2178
-- Secrets MUST be stripped before export: CA private keys are regex-removed from client profiles and keygen bundles — js:1605-1608, keygen:1260-1263
+- Secrets MUST be stripped before export: CA private keys are regex-removed from client profiles and keygen bundles — js:1605-1608, keygen:1326-1329
 - Export artifacts MUST be RAM-only, token-randomized and revoked when the modal closes — js:2477-2496, libexec:810-867
-- `keygenclean` MUST run on every terminal keygen branch — keygen:512, keygen:672-707
 - Editor Save MUST re-validate via `keymeta`; invalid content keeps Save blocked; the restart fires only when something was saved — keygen:420-440, keygen:456-462
 
 ## Behavior
@@ -27,13 +30,13 @@ Fired unawaited on dashboard load (js:5951). The worker (pidfile `/var/run/openv
 **TODO: verify** — the CA file intentionally bundles key+cert and is reused as `-CA` **and** `-CAkey` for signing; `keymeta` reports it as "SECRET-KEY-CA BUNDLED" (libexec:2026-2033). Intended UX unconfirmed — libexec:2179-2185, libexec:2194-2224
 
 ### Staged keygen (`keygen`)
-Eight types `ca|server-key|server-cert|client-key|client-cert|dh|server-tls2|client-tls2` (libexec:2302). Each stage runs as a background subshell writing `/tmp/openvpn.keygen.<asset>.tmp` plus a `[CMD]` trail in `/tmp/openvpn.keygen.log` (libexec:2280-2296). `executeAsynchronousKeyGen` (keygen:502) chains `pki` (ca → server-key → server-cert), `client_pki` (client-key → client-cert signed by the instance CA file `ca_<id>.crt`, libexec:2426-2427) or single modes; custom CLI options are split on `;` into per-stage openssl flags (keygen:520-531).
+Eight types `ca|server-key|server-cert|client-key|client-cert|dh|server-tls2|client-tls2` (libexec:2302). Each stage runs as a background subshell writing `/tmp/openvpn.keygen.<asset>.tmp` plus a `[CMD]` trail in `/tmp/openvpn.keygen.log` (libexec:2280-2296). `executeAsynchronousKeyGen` (keygen:502) chains `pki` (ca → server-key → server-cert), `client_pki` (client-key → client-cert signed by the instance CA file `ca_<id>.crt`, libexec:2426-2427) or single modes; custom CLI options are split on `;` into per-stage openssl flags (keygen:520-531). The frontend poller is a race-guarded state machine (single-flight ticks, one-shot log snapshots, PEM-validated stage assets, awaited `keygenclean` before the terminal callback — keygen:595-768, invariants above).
 Security note (researched): the `$custom` string is expanded **unquoted** into openssl/dhparam command lines (libexec:2322, libexec:2358-2360, libexec:2441-2447); `internal_checkname` bounds it (no spaces/metacharacters possible) — libexec:111-130.
 
 ### Save & modals
-- `saveKeysToDisk` (keygen:719-757): `pki` → `ca_<id>.crt`/`server_<id>.key`/`server_<id>.crt`; `dh` → `dh_<id>.pem`; tls2 → `<server|client>_<id>.tls2.key`.
-- Automated post-creation modal (`openAutomatedPostKeyGenModal` keygen:758-930) opens for every new server (js:4621-4624): *Yes* → `createInstance` then chained `pki`+`server_tls2` generation and save (keygen:850-898); *No* → clone default keys (keygen:837-842); *Backup* → `importBackupInstance` (keygen:827-831); *Close* → `uciSaveApplyRestart` (keygen:900-904). Only server-backup imports skip this modal (js:4592-4617).
-- Manual generator (`openKeyGenModal` keygen:1314-1362): mode/strength/validity/CN selects; Save is two-click confirmed for destructive modes ("…will instantly break all active VPN tunnels", keygen:1224-1252); export bundle strips the CA key (keygen:1260-1263); close warns about unsaved keys (keygen:1298-1305).
+- `saveKeysToDisk` (keygen:785-823): `pki` → `ca_<id>.crt`/`server_<id>.key`/`server_<id>.crt`; `dh` → `dh_<id>.pem`; tls2 → `<server|client>_<id>.tls2.key`.
+- Automated post-creation modal (`openAutomatedPostKeyGenModal` keygen:824-996) opens for every new server (js:4621-4624): *Yes* → `createInstance` then chained `pki`+`server_tls2` generation and save (keygen:916-964); *No* → clone default keys (keygen:903-908); *Backup* → `importBackupInstance` (keygen:893-897); *Close* → `uciSaveApplyRestart` (keygen:966-970). Only server-backup imports skip this modal (js:4592-4617).
+- Manual generator (`openKeyGenModal` keygen:1380-1428): mode/strength/validity/CN selects; Save is two-click confirmed for destructive modes ("…will instantly break all active VPN tunnels", keygen:1290-1318); export bundle strips the CA key (keygen:1326-1329); close warns about unsaved keys (keygen:1364-1371).
 
 ### Editor & upload validation
 - Key editor (`openKeyEditorModal` keygen:279-500) shows/edits `/etc/openvpn/keys/<file>`; Save → `secureWriteFile` + `keymeta` re-validation; Download via browser Blob.
@@ -51,7 +54,7 @@ Security note (researched): the `$custom` string is expanded **unquoted** into o
 
 - `KEYTYPE` generation modes + strength/validity tokens (`rsa2048_ec`, `ec`, `100`, …) — keygen:155-177
 - `CRYPTO_TYPE` classification enum (`CA_TRUE`, `STANDARD_CERTIFICATE`, `PUBLIC_KEY`, `PRIVATE-KEY`, `TLS2_SERVER_KEY`, `TLS2_CLIENT_KEY`, `DH_PARAMETERS`, `INVALID_KEY`) — keygen:199-208
-- Keygen modal state `{mode, isGenerated, hasSaved, pkiData, singleData}` — keygen:1327-1333
+- Keygen modal state `{mode, isGenerated, hasSaved, pkiData, singleData}` — keygen:1385-1391
 - On-disk naming: `/etc/openvpn/keys/{ca,server,client}_<id>.*`, `dh_<id>.pem`, defaults `*_default.*` — libexec:2115-2123; layout in `contracts/filesystem.md`
 
 ## Edge cases & known quirks
